@@ -9,6 +9,9 @@
 チェック対象は入力クエリではなく、**ドメインデータの品質** である。  
 入力クエリ群は、ドメインデータの品質を測るための評価用プローブとして使う。
 
+このToolで使うRAGパイプラインは、評価対象ではなく、ドメインデータを診断するための固定プローブである。  
+検索方式やpromptの優劣を比較することではなく、**現在のドメインデータが入力クエリ群に答える材料として十分か** を判定することを目的にする。
+
 ## 2. 解決する課題
 
 RAGやLLMチャットボットを作るとき、開発者は検索方式やpromptを調整しがちである。
@@ -28,6 +31,9 @@ RAGやLLMチャットボットを作るとき、開発者は検索方式やpromp
 
 このToolでは、RAGパイプラインの品質ではなく、**RAGで使うドメインデータが、想定クエリに答えるための材料として十分か** を診断する。
 
+そのため、retrieval missやgeneration failureは主な診断カテゴリにはしない。  
+それらは、ドメインデータ診断のための補助観測として扱う。
+
 ## 3. 目的
 
 ユーザーが持っている入力クエリ群に対して、以下を明らかにする。
@@ -42,6 +48,28 @@ RAGやLLMチャットボットを作るとき、開発者は検索方式やpromp
 最終的な価値は、以下。
 
 > RAGの実装を頑張る前に、どんなドメインデータを登録・修正・構造化すべきかを具体的に分かるようにする。
+
+### 3.1 評価対象と非評価対象
+
+評価対象:
+
+- ドメインデータに必要なトピックが存在するか
+- 回答に必要な条件、例外、制限、手順が書かれているか
+- 根拠として使える粒度と明確さで文書化されているか
+- ユーザー語彙と文書語彙のズレが大きすぎないか
+- 同じ内容が重複、分散、矛盾していないか
+- 自動回答してよい内容と有人対応すべき内容が区別されているか
+
+評価対象ではないもの:
+
+- RAGパイプライン構成の優劣
+- BM25、vector、hybrid検索の比較
+- rerankerやquery rewriteの効果比較
+- prompt templateや生成モデルの比較
+- RAG回答そのものの品質改善
+
+RAGパイプラインは、あらかじめ用意した標準構成を使う。  
+その標準構成でクエリを流し、取得context、生成回答、LLM judgeの判定を材料にして、ドメインデータ側の不足や弱さを分類する。
 
 ## 4. 想定ユーザー
 
@@ -105,9 +133,79 @@ RAGの検索方式やrerankerを調整する前に、データ側の整備タス
 - 根拠が散らばる: 文書分割、統合、関連リンク整理が先
 - 重複や矛盾が多い: ナレッジ整理、canonical文書決定が先
 
-## 6. 入力
+## 6. 診断フロー
 
-### 6.1 ドメインデータ
+### 6.1 標準RAGパイプラインを診断用プローブとして使う
+
+MVPでは、ユーザーがRAG構成を細かく切り替える必要はない。  
+Tool側で標準的なRAGパイプラインを用意し、すべての入力クエリを同じ条件で処理する。
+
+標準フロー:
+
+```text
+ドメインデータ読み込み
+→ chunking
+→ 検索インデックス作成
+→ 入力クエリごとに関連chunk取得
+→ 固定promptで回答生成
+→ LLM judgeでデータ品質診断
+→ クエリ単位の診断ログ生成
+→ Markdownレポート生成
+```
+
+このRAGパイプラインの役割は、良い回答を作ること自体ではなく、次の観測材料を作ることである。
+
+- 検索で取得された根拠候補
+- 根拠候補の不足、分散、曖昧さ
+- 生成回答が質問に答えられるか
+- 生成回答が根拠文書だけで支えられているか
+- LLM judgeによるデータ品質カテゴリ
+
+### 6.2 LLM judgeの役割
+
+LLM judgeは、RAG回答の採点者ではなく、ドメインデータ品質の診断者として使う。
+
+LLM judgeに判定させること:
+
+- この質問に答えるための情報がドメインデータ内にあるか
+- 情報がある場合、条件、例外、手順、制限まで十分か
+- 根拠が1つの文書で明確に説明されているか
+- 複数文書に分散していて回答しづらくないか
+- ユーザー語彙と文書語彙にズレがないか
+- 自動回答してよい質問か、有人対応へ回すべき質問か
+- 追加すべきFAQ、文書、見出し、条件、例外は何か
+
+LLM judgeに主目的として判定させないこと:
+
+- どの検索方式が優れているか
+- どのpromptが優れているか
+- どの生成モデルが優れているか
+- RAG構成をどうチューニングすべきか
+
+### 6.3 補助観測として残すRAG実行結果
+
+retrievalやgenerationの結果は、主分類ではなく補助情報として保存する。
+
+例:
+
+```json
+{
+  "pipeline_observation": {
+    "retrieval_hit": true,
+    "answer_generated": true,
+    "answer_grounded": false,
+    "top_k": 5,
+    "judge_confidence": 0.82
+  }
+}
+```
+
+補助観測は、診断カテゴリの根拠説明に使う。  
+ただし、最終レポートでは「検索が悪い」ではなく、「検索で使いやすい見出しや語彙が不足している」「必要情報が文書にない」のように、ドメインデータ側の改善アクションへ変換する。
+
+## 7. 入力
+
+### 7.1 ドメインデータ
 
 初期MVPではMarkdownを主対象にする。
 
@@ -128,7 +226,7 @@ data/docs/
 - Notion export
 - Help Center export
 
-### 6.2 入力クエリ群
+### 7.2 入力クエリ群
 
 入力クエリ群は、RAGシステムに答えさせたい本番想定質問である。  
 このToolではクエリ自体を評価するのではなく、ドメインデータの不足や改善点を見つけるために使う。
@@ -139,7 +237,7 @@ data/docs/
 {"id":"q003","query":"法人契約で請求書払いはできますか？","category":"billing"}
 ```
 
-### 6.3 任意の期待情報
+### 7.3 任意の期待情報
 
 正解文書や期待回答がある場合だけ使う。  
 MVPでは必須にしない。
@@ -148,9 +246,9 @@ MVPでは必須にしない。
 {"query_id":"q001","expected_doc_ids":["pricing.md"],"expected_answer":"無料トライアル中に解約すれば料金は発生しない。"}
 ```
 
-## 7. 出力
+## 8. 出力
 
-### 7.1 クエリ起点のデータ診断ログ
+### 8.1 クエリ起点のデータ診断ログ
 
 1クエリごとに、ドメインデータ側の状態をJSONLで保存する。
 
@@ -162,6 +260,12 @@ MVPでは必須にしない。
   "evidence_strength": "strong",
   "evidence_doc_ids": ["pricing.md"],
   "data_issue_type": null,
+  "pipeline_observation": {
+    "retrieval_hit": true,
+    "answer_generated": true,
+    "answer_grounded": true,
+    "judge_confidence": 0.91
+  },
   "recommended_data_action": "現状維持。RAGパイプライン実験へ進める。"
 }
 ```
@@ -176,11 +280,17 @@ MVPでは必須にしない。
   "evidence_strength": "none",
   "evidence_doc_ids": [],
   "data_issue_type": "missing_topic",
+  "pipeline_observation": {
+    "retrieval_hit": false,
+    "answer_generated": false,
+    "answer_grounded": false,
+    "judge_confidence": 0.88
+  },
   "recommended_data_action": "法人契約の支払い方法に関するFAQを追加する。請求書払いの可否、条件、問い合わせ先を明記する。"
 }
 ```
 
-### 7.2 ドメインデータ品質レポート
+### 8.2 ドメインデータ品質レポート
 
 Markdownで出力する。
 
@@ -211,29 +321,41 @@ Markdownで出力する。
 ## Recommended Next Actions
 
 1. missing_topicの多いカテゴリからFAQを追加する
-2. weak_conditionの文書に条件・例外を追記する
+2. missing_condition / missing_exceptionの文書に条件・例外を追記する
 3. terminology_gapの語彙をメタデータまたは見出しに反映する
 ```
 
-## 8. 診断カテゴリ
+## 9. 診断カテゴリ
 
-### 8.1 sufficient
+### 9.1 sufficient
 
 既存ドメインデータに、入力クエリへ答えるための十分な情報がある。
 
-### 8.2 weak_condition
-
-基本情報はあるが、条件、例外、制限、前提が不足している。
-
-### 8.3 missing_topic
+### 9.2 missing_topic
 
 入力クエリに対応するトピックが既存ドメインデータにない。
 
-### 8.4 fragmented_evidence
+### 9.3 missing_condition
+
+基本情報はあるが、条件、例外、制限、前提が不足している。
+
+### 9.4 missing_exception
+
+通常ケースの説明はあるが、例外ケースや境界条件が不足している。
+
+### 9.5 missing_procedure
+
+方針や結論は書かれているが、ユーザーが実行するための手順が不足している。
+
+### 9.6 weak_evidence
+
+関連情報はあるが、根拠として曖昧で、回答を支えるには弱い。
+
+### 9.7 fragmented_evidence
 
 回答に必要な情報が複数文書に散らばっている。
 
-### 8.5 terminology_gap
+### 9.8 terminology_gap
 
 文書内に情報はあるが、ユーザー語彙と文書語彙がズレている。
 
@@ -242,21 +364,37 @@ Markdownで出力する。
 - ユーザー: 「退会」
 - 文書: 「アカウント削除」
 
-### 8.6 weak_structure
+### 9.9 weak_structure
 
 見出し、タイトル、文書粒度、箇条書き、表などの構造が弱く、RAGで根拠として使いづらい。
 
-### 8.7 duplicated_or_conflicting
+### 9.10 duplicated_or_conflicting
 
 重複または矛盾する記述がある。
 
-### 8.8 not_suitable_for_auto_answer
+### 9.11 ambiguous_policy
+
+方針や判断基準が曖昧で、クエリに対して一貫した回答を作りづらい。
+
+### 9.12 not_suitable_for_auto_answer
 
 個別契約、個別状態、権限、本人確認などが必要で、文書だけで自動回答しない方がよい。
 
-## 9. MVP仕様
+### 9.13 pipeline_observation
 
-### 9.1 コマンド
+RAG実行時の観測結果。  
+診断カテゴリではなく、データ品質判断を補助する情報として扱う。
+
+例:
+
+- retrieval_hit
+- answer_generated
+- answer_grounded
+- judge_confidence
+
+## 10. MVP仕様
+
+### 10.1 コマンド
 
 ```sh
 rag-domain-data-quality check \
@@ -265,13 +403,14 @@ rag-domain-data-quality check \
   --out ./reports/domain-data-quality-report.md
 ```
 
-### 9.2 MVPで実装すること
+### 10.2 MVPで実装すること
 
 - Markdown文書の読み込み
 - 見出し単位または段落単位のchunking
-- BM25検索
-- embedding検索
+- 固定RAGパイプライン
+- BM25検索または軽量なembedding検索
 - クエリごとの関連文書候補取得
+- 固定promptによる診断用回答生成
 - LLM judgeによるドメインデータ品質診断
 - データ課題カテゴリ付与
 - 追加すべき文書/FAQ候補の生成
@@ -279,7 +418,7 @@ rag-domain-data-quality check \
 - JSONLログ出力
 - Markdownレポート出力
 
-### 9.3 MVPで実装しないこと
+### 10.3 MVPで実装しないこと
 
 - Web UI
 - 認証
@@ -289,51 +428,65 @@ rag-domain-data-quality check \
 - 複数ベクトルDB対応
 - 自動FAQ本文の本番投入
 - 複雑な権限制御
+- RAGパイプラインのチューニングUI
 - RAGパイプライン構成比較
+- reranker/query rewriteの効果比較
 - Agentic RAG評価
 
-## 10. 評価指標
+## 11. 評価指標
 
-### 10.1 ドメインデータ品質指標
+### 11.1 ドメインデータ品質指標
 
 - sufficient rate
 - missing topic rate
-- weak condition rate
+- missing condition rate
+- missing exception rate
+- missing procedure rate
+- weak evidence rate
 - fragmented evidence rate
 - terminology gap rate
 - weak structure rate
 - duplicated/conflicting rate
+- ambiguous policy rate
 - auto-answer unsuitable rate
 
-### 10.2 データ改善タスク指標
+### 11.2 データ改善タスク指標
 
 - 追加すべきFAQ数
 - 追記すべき文書数
 - 統合すべき重複トピック数
 - 見出し改善候補数
 - メタデータ追加候補数
+- 例外条件の追記候補数
+- 手順化すべきトピック数
 
-### 10.3 運用指標
+### 11.3 運用指標
 
 - 1クエリあたりjudgeコスト
 - 1クエリあたり処理時間
 - LLM judge失敗率
 
-## 11. 画面イメージ（将来）
+## 12. 画面イメージ（将来）
 
 初期はCLIでよい。  
 将来的にWeb UIを作る場合は以下。
 
 - Dataset upload
 - Query set upload
+- Diagnosis settings
+  - fixed RAG pipeline
+  - top-k
+  - LLM judge ON/OFF
+- Run diagnosis button
 - Domain data quality summary
 - Required data additions
 - Existing document improvement list
 - Terminology gap view
 - Evidence viewer
+- Query-level diagnosis table
 - Markdown report download
 
-## 12. RAG Pipeline Experiment Labとの関係
+## 13. RAG Pipeline Experiment Labとの関係
 
 このToolは、RAGパイプラインを調整する前段で使う。
 
@@ -345,15 +498,14 @@ rag-domain-data-quality check \
 
 データに必要な情報がないままRAG Pipeline Experiment Labを使うと、パイプライン改善の効果を誤解しやすい。
 
-## 13. 面接・職務経歴書での打ち出し方
+## 14. 面接・職務経歴書での打ち出し方
 
 > RAGアプリケーションの精度改善において、検索・生成を調整する前に、入力クエリ群から必要なドメインデータを逆算し、既存ナレッジの不足、条件不足、表現ズレ、文書構造の弱さを診断するCLIを設計・実装した。診断結果をもとに、追加すべきFAQ、追記すべき条件、統合すべき文書、改善すべき見出しをMarkdownレポートとして出力できるようにした。
 
-## 14. 次に決めること
+## 15. 次に決めること
 
 1. 最初に使うサンプルドメイン
 2. 入力クエリJSONLの必須フィールド
 3. LLM judgeのデータ品質診断プロンプト
 4. データ課題カテゴリの最小セット
 5. Markdownレポートのテンプレート
-
